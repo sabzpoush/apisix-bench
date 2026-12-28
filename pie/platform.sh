@@ -73,6 +73,9 @@ ingress_state() { # does Swarm publish ports on this machine at all, and what do
   echo "  ingress rules in the nat table:" >&2
   $SUDO iptables -t nat -S 2>&1 | grep -i ingress | mask | head -n 12 >&2 || true
   echo "  modules: $(lsmod | awk '/^(ip_vs|xt_ipvs|xt_nat|nft_compat|vxlan|xt_REDIRECT|nf_conntrack)/{print $1}' | paste -sd' ')" >&2
+  echo "  dockerd on ingress and IPVS:" >&2
+  $SUDO journalctl -u docker --since '-10min' -o cat --no-pager 2>/dev/null | grep -iE 'ipvs|ip_vs|ingress' | sed -E 's/^time="[^"]*" //' |
+    mask | sed -E 's/[a-z0-9]{25,}/<id>/g' | sort | uniq -c | sort -rn | head -n 15 >&2 || true
   echo "  dockerd warnings:" >&2
   $SUDO journalctl -u docker --since '-10min' -o cat --no-pager 2>/dev/null | grep -E 'level=(warning|error)' | sed -E 's/^time="[^"]*" //' |
     mask | sed -E 's/[a-z0-9]{25,}/<id>/g' | sort | uniq -c | sort -rn | head -n 15 >&2 || true
@@ -159,6 +162,17 @@ make_networks() { # same options as the platform's setup script: plain attachabl
 }
 upstream_network() { stack_json | jq -r '.networks[] | select(.external) | .name' | grep public | head -n 1; }
 
+ipvs() { # Swarm's published ports and service VIPs are IPVS; cloud kernels may ship it separately
+  echo "ip_vs loaded before: $(lsmod | grep -c '^ip_vs ' || true), known to this kernel: $(modinfo -n ip_vs 2>/dev/null | wc -l)" >&2
+  if ! $SUDO modprobe -a ip_vs ip_vs_rr 2>/dev/null; then
+    echo "modprobe ip_vs failed: installing the kernel's extra modules" >&2
+    { $SUDO apt-get update -qq && $SUDO apt-get install -y -qq "linux-modules-extra-$(uname -r)"; } >"$STATE/modules.log" 2>&1 ||
+      { tail -n 5 "$STATE/modules.log" | mask >&2; die "no extra modules for this kernel"; }
+    $SUDO modprobe -a ip_vs ip_vs_rr || die "this machine has no IPVS"
+  fi
+  say "ok    IPVS: $(lsmod | awk '/^ip_vs/{print $1}' | paste -sd' ')"
+}
+
 up() {
   [ -f "$AX/docker-swarm.yml" ] || die "edge files missing: run common/unpack-edge.sh"
   mkdir -p "$STATE"
@@ -167,6 +181,7 @@ up() {
   grep -vE '^(SSL_CERTS|SSL_RETIRED_IDS|ENV|ENVIRONMENT)=' "$AX/routes/routes.env.example" >"$AX/routes/routes.env"
   [ -n "$(api_host)" ] || die "no host name in routes.env"
 
+  ipvs
   docker info --format '{{.Swarm.LocalNodeState}}' | grep -qx active || run swarm-init docker swarm init --advertise-addr "$(node_ip)"
   run networks make_networks
   run tls make_tls
@@ -208,6 +223,11 @@ EOF
   for i in $(seq 10); do is 200 "$GET_PATH" && break; sleep 2; done
   is 200 "$GET_PATH" || { reach; die "GET through the published port is not 200"; }
   say "ok    GET through the published port"
+  # As in production, the gateway must reach the backend through the service VIP.
+  local vip; vip="$(docker service inspect "$SERVICE-service-main" --format '{{(index .Endpoint.VirtualIPs 0).Addr}}' | cut -d/ -f1)"
+  [ "$(docker exec "$(cid_of apisix_apisix)" getent ahostsv4 "$SERVICE-service-main" | awk '{print $1}' | sort -u)" = "$vip" ] ||
+    die "the backend name does not resolve to the service VIP alone"
+  say "ok    backend reached through its service VIP"
   local direct; direct="$(code -H "Host: $TARGET_HOST" "$TARGET_DIRECT$GET_PATH")"
   [ "$direct" = 200 ] || die "direct GET answers $direct"
   say "up: one gateway replica, 2 workers, 2 CPUs, 3 GB"
