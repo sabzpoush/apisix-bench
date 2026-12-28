@@ -1,0 +1,87 @@
+# Both platforms one after the other on the same machine, so differences between runners cancel out.
+# Order A: Swarm, Kubernetes, Swarm. Order B: Kubernetes, Swarm, Kubernetes. The Kubernetes side uses the
+# Swarm side's gateway image and WAF rules (variant pie-waf): only the platform differs.
+name: compare (same machine)
+on:
+  push:
+    branches: [bench/compare]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: compare-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  bench:
+    name: ${{ matrix.order }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [pie kube pie, kube pie kube]
+    env:
+      KUBE_VARIANT: pie-waf
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take each side's platform script from its branch
+        run: |
+          git fetch -q --depth 1 origin bench/pie && git checkout -q FETCH_HEAD -- pie && echo "pie  $(git rev-parse --short FETCH_HEAD)"
+          git fetch -q --depth 1 origin bench/kube && git checkout -q FETCH_HEAD -- kube && echo "kube $(git rev-parse --short FETCH_HEAD)"
+      - name: Unpack the Swarm files
+        env:
+          EDGE_1: ${{ secrets.PIE_EDGE_1 }}
+          EDGE_2: ${{ secrets.PIE_EDGE_2 }}
+          EDGE_3: ${{ secrets.PIE_EDGE_3 }}
+          EDGE_4: ${{ secrets.PIE_EDGE_4 }}
+          EDGE_5: ${{ secrets.PIE_EDGE_5 }}
+        run: |
+          bash common/unpack-edge.sh && mv edge edge-pie
+          sed -n 's/^\(API\|WS\)_HOST_[A-Z]*=//p' edge-pie/stacks/apisix/routes/routes.env.example | sort -u |
+            while read -r h; do echo "::add-mask::$h"; done
+      - name: Unpack the Kubernetes files
+        env:
+          EDGE_1: ${{ secrets.KUBE_EDGE_1 }}
+          EDGE_2: ${{ secrets.KUBE_EDGE_2 }}
+          EDGE_3: ${{ secrets.KUBE_EDGE_3 }}
+          EDGE_4: ${{ secrets.KUBE_EDGE_4 }}
+          EDGE_5: ${{ secrets.KUBE_EDGE_5 }}
+          EDGE_6: ${{ secrets.KUBE_EDGE_6 }}
+          EDGE_7: ${{ secrets.KUBE_EDGE_7 }}
+          EDGE_8: ${{ secrets.KUBE_EDGE_8 }}
+          EDGE_9: ${{ secrets.KUBE_EDGE_9 }}
+        run: |
+          bash common/unpack-edge.sh && mv edge edge-kube
+          . edge-kube/bench.env
+          echo "::add-mask::$API_HOST"
+          echo "::add-mask::${API_HOST#*.}"
+      - name: Run both platforms in turn
+        env:
+          CONNS: "64"
+          WAF_CONNS: "32"
+          REPEATS: "2"
+          DURATION: "20"
+        run: |
+          export PIE_EDGE_DIR="$PWD/edge-pie" EDGE_DIR="$PWD/edge-kube"
+          round=0
+          for side in ${{ matrix.order }}; do
+            round=$((round + 1))
+            echo "=== round $round: $side"
+            bash "$side/platform.sh" up
+            sleep 20
+            bash common/bench.sh "$side" "round$round"
+            sudo -E bash "$side/platform.sh" down
+            sleep 10
+          done
+      - name: No failed requests
+        run: jq -e -s '[.[].samples[] | .non_2xx + .socket_errors + .timeouts] | add == 0' results/*.json
+      - name: Artifact name
+        if: ${{ !cancelled() }}
+        run: echo "NAME=$(echo '${{ matrix.order }}' | tr ' ' '-')" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: compare-${{ env.NAME }}
+          path: results/*.json
+          if-no-files-found: ignore
