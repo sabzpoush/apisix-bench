@@ -162,6 +162,13 @@ make_networks() { # same options as the platform's setup script: plain attachabl
 }
 upstream_network() { stack_json | jq -r '.networks[] | select(.external) | .name' | grep public | head -n 1; }
 
+small_size() { # always from the untouched copy, so up can run again after down
+  local f="$AX/docker-swarm.yml" r='^      replicas: 3$' c='^          cpus: "5\.0"$'
+  [ -f "$f.orig" ] || cp "$f" "$f.orig"
+  [ "$(grep -cE "$r" "$f.orig")" = 1 ] && [ "$(grep -cE "$c" "$f.orig")" = 1 ] || die "the gateway's size lines changed in the stack file"
+  sed -E "s/$r/      replicas: 1/; s/$c/          cpus: \"2.0\"/" "$f.orig" >"$f"
+}
+
 up() {
   [ -f "$AX/docker-swarm.yml" ] || die "edge files missing: run common/unpack-edge.sh"
   mkdir -p "$STATE"
@@ -185,7 +192,7 @@ up() {
 
   # The size is edited in the unpacked copy, not given as a second compose file: merging two files keeps
   # one entry per published port, and the gateway publishes 9143 for both TCP and UDP.
-  sed -i -E 's/^(      replicas: )3$/\11/; s/^(          cpus: )"5\.0"$/\1"2.0"/' "$AX/docker-swarm.yml"
+  small_size
   export APISIX_WORKER_PROCESSES=2
   APISIX_REAL_IP_TRUSTED_PROXIES="$(docker network inspect ingress --format '{{(index .IPAM.Config 0).Subnet}}')"
   export APISIX_REAL_IP_TRUSTED_PROXIES
@@ -196,8 +203,10 @@ up() {
   size="$(docker service inspect apisix_apisix --format '{{.Spec.Mode.Replicated.Replicas}} {{.Spec.TaskTemplate.Resources.Limits.NanoCPUs}} {{.Spec.TaskTemplate.Resources.Limits.MemoryBytes}}')"
   [ "$size" = "1 2000000000 3221225472" ] || die "unexpected size: $size"
 
-  docker service inspect apisix_apisix --format '{{json .Endpoint.Ports}}' |
-    jq -e 'any(.[]; .PublishedPort == 9143 and .Protocol == "tcp" and .PublishMode == "ingress")' >/dev/null || die "9143/tcp is not published"
+  local ports
+  ports="$(docker service inspect apisix_apisix --format '{{json .Endpoint.Ports}}' |
+    jq -r '[.[] | select(.PublishMode == "ingress") | "\(.PublishedPort)/\(.Protocol)"] | sort | join(" ")')"
+  [ "$ports" = "442/tcp 9143/tcp 9143/udp" ] || die "unexpected published ports: $ports"
 
   run routes bash "$AX/script/bootstrap-routes.sh" --env production --no-grpc --only "$ROUTE"
   run no-rate-limit bash "$AX/script/disable-limit-req.sh" --only "$ROUTE"
