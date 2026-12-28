@@ -73,7 +73,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           bash kube/platform.sh down
-          docker run -d --rm --name t -p 9143:80 nginx:1.29-alpine >/dev/null
+          docker run -d --rm --name after-down -p 9143:80 nginx:1.29-alpine >/dev/null
           sleep 3
           curl -sS -o /dev/null -w 'published Docker port 9143 after down: %{http_code}\n' "http://$(hostname -I | awk '{print $1}'):9143/"
-          docker rm -f t >/dev/null
+          docker rm -f after-down >/dev/null

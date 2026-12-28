@@ -14,6 +14,7 @@ WORK=/tmp/apisix-bench-kube
 VARIANT="${KUBE_VARIANT:-develop}"
 RKE2_VERSION="${RKE2_VERSION:-v1.37.4+rke2r1}"
 LOCAL_PATH_VERSION="${LOCAL_PATH_VERSION:-v0.0.39}"
+JQ_SHA256=020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d
 WORKERS=2 CPUS=2 MEMORY=3Gi
 GET_PATH='/catalog/api/products?page=2&limit=24&sort=price_desc&brand=sample'
 POST_PATH='/catalog/api/products/bulk'
@@ -21,7 +22,7 @@ SQLI='/catalog/api/products?id=1%27%20OR%20%271%27%3D%271%27%20--%20'
 XSS='/catalog/api/products?q=%3Cscript%3Ealert(1)%3C/script%3E'
 
 export KUBECONFIG=/etc/rancher/rke2/rke2.yaml
-export PATH="/var/lib/rancher/rke2/bin:$PATH"
+export PATH="$WORK/bin:/var/lib/rancher/rke2/bin:$PATH"
 KP="$WORK/kube" AX="$WORK/kube/stacks/apisix" LOG="$WORK/log"
 if [ "$(id -u)" = 0 ]; then SUDO=""; else SUDO="sudo"; fi
 # shellcheck disable=SC1091
@@ -50,6 +51,13 @@ must_sed() {   # must_sed <file> <fixed text expected once> <sed expression>
   sed -i "$3" "$1"
 }
 run_script() { bash "$AX/script/kube-run.sh" "$@"; }
+
+install_jq() {   # the stack's WAF script does not parse with jq 1.7 (Ubuntu 24.04); the servers' Ubuntu 26.04 has 1.8
+  mkdir -p "$WORK/bin"
+  curl -sfL --retry 5 -o "$WORK/bin/jq" https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-amd64
+  echo "$JQ_SHA256  $WORK/bin/jq" | sha256sum -c -
+  chmod +x "$WORK/bin/jq"
+}
 
 install_rke2() {
   local w _
@@ -123,7 +131,7 @@ make_secrets() {   # everything random, made here
   printf 'subjectAltName=DNS:apisix,DNS:grpc\nextendedKeyUsage=serverAuth,clientAuth\n' > "$le/grpc.ext"
   openssl x509 -req -in "$le/grpc.csr" -CA "$grpc/grpc_ca_pem" -CAkey "$le/ca.key" -CAcreateserial -days 30 \
     -extfile "$le/grpc.ext" -out "$grpc/grpc_service_cert_pem"
-  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 30 -subj "/CN=bench" -addext "subjectAltName=DNS:$API_HOST" \
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 -days 30 -subj "/CN=bench" -addext "subjectAltName=DNS:$API_HOST" \
     -keyout "$le/privkey.pem" -out "$le/fullchain.pem"
   cp "$le/fullchain.pem" "$le/chain.pem"
   LE_DIR="$le" bash "$KP/scripts/sync-letsencrypt.sh"
@@ -159,6 +167,7 @@ up() {
   # shellcheck disable=SC1091
   . "$WORK/bench.env"
   say "variant $VARIANT, stack commit $KUBE_COMMIT, WAF from $([ "$VARIANT" = pie-waf ] && echo "the Swarm repo $PIE_COMMIT" || echo "the stack itself")"
+  quiet jq install_jq
   quiet rke2 install_rke2
   quiet local-path kubectl apply -f "https://raw.githubusercontent.com/rancher/local-path-provisioner/$LOCAL_PATH_VERSION/deploy/local-path-storage.yaml"
   # shellcheck disable=SC2086
@@ -167,12 +176,12 @@ up() {
   ip="$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
   quiet secrets make_secrets
   resize "$ip"
-  for s in cert-manager gateway-valkey apisix; do quiet "deploy-$s" bash "$KP/scripts/deploy.sh" "$s"; done
+  for s in cert-manager apisix; do quiet "deploy-$s" bash "$KP/scripts/deploy.sh" "$s"; done
   quiet etcd-auth kubectl -n apisix wait --for=condition=complete job/etcd-auth --timeout=300s
   quiet backend backend
   $SUDO sed -i '/# apisix-bench-kube$/d' /etc/hosts
   echo "$ip $API_HOST # apisix-bench-kube" | $SUDO tee -a /etc/hosts >/dev/null
-  quiet routes run_script bootstrap-routes.sh --env production
+  quiet routes run_script bootstrap-routes.sh --env production --no-grpc --only catalog-all   # as on the Swarm side
   quiet rate-limit-off run_script disable-limit-req.sh --only catalog-all
   waf off
 }
@@ -259,7 +268,7 @@ check() {   # proves the three modes and prints what is active (names and sizes 
   expect "CPU limit" "$(cat "$cg/cpu.max")" "$((CPUS * 100000)) 100000"
   expect "memory limit" "$(cat "$cg/memory.max")" "$((3 * 1024 * 1024 * 1024))"
   expect "gateway replicas" "$(kubectl -n apisix get deploy apisix -o jsonpath='{.status.readyReplicas}/{.spec.replicas}')" 1/1
-  expect "nginx workers" "$(ps -eo args | grep -c '^nginx: worker process$' || true)" "$((WORKERS + 1))"   # + 1 of the backend
+  expect "nginx workers" "$(ps -o args= -p "$(paste -sd, "$cg/cgroup.procs")" | grep -c 'nginx: worker process$' || true)" "$WORKERS"
   echo "gateway CPU weight: $(cat "$cg/cpu.weight"); image: $(sed -nE 's|.*/apisix:([^@ ]+).*|\1|p' "$AX/apisix.yaml" | head -n 1)"
   [ "$BAD" = 0 ]
 }
