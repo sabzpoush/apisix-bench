@@ -1,0 +1,79 @@
+# Kubernetes side: RKE2 + Cilium on the runner, the gateway stack, then the shared load test.
+# "[quick]" in the commit message runs a short load test (not a result).
+name: kube
+on:
+  push:
+    branches: [bench/kube]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: kube-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  bench:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [develop, pie-waf]
+    env:
+      KUBE_VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack the gateway files
+        env:
+          EDGE_1: ${{ secrets.KUBE_EDGE_1 }}
+          EDGE_2: ${{ secrets.KUBE_EDGE_2 }}
+          EDGE_3: ${{ secrets.KUBE_EDGE_3 }}
+          EDGE_4: ${{ secrets.KUBE_EDGE_4 }}
+          EDGE_5: ${{ secrets.KUBE_EDGE_5 }}
+          EDGE_6: ${{ secrets.KUBE_EDGE_6 }}
+          EDGE_7: ${{ secrets.KUBE_EDGE_7 }}
+          EDGE_8: ${{ secrets.KUBE_EDGE_8 }}
+          EDGE_9: ${{ secrets.KUBE_EDGE_9 }}
+        run: |
+          bash common/unpack-edge.sh
+          . edge/bench.env
+          echo "::add-mask::$API_HOST"
+          echo "::add-mask::${API_HOST#*.}"
+      - name: Platform up
+        run: bash kube/platform.sh up
+      - name: Sanity checks
+        run: bash kube/platform.sh check
+      - name: Idle machine
+        run: |
+          sleep 20
+          vmstat 15 2 | tail -n 1 | awk '{print "CPU busy with no traffic: " 100-$15 "% of the machine"}'
+          free -m
+      - name: Load test
+        env:
+          MSG: ${{ github.event.head_commit.message }}
+        run: |
+          if [[ "$MSG" == *"[quick]"* ]]; then export REPEATS=1 DURATION=5 WARMUP=3; fi
+          bash common/bench.sh kube "$KUBE_VARIANT"
+      - name: No failed requests
+        run: |
+          jq -e '[.samples[] | .non_2xx + .socket_errors + .timeouts] | add == 0' "results/kube-$KUBE_VARIANT.json"
+      - name: Pods after the test
+        if: ${{ !cancelled() }}
+        run: |
+          export KUBECONFIG=/etc/rancher/rke2/rke2.yaml PATH="/var/lib/rancher/rke2/bin:$PATH"
+          kubectl get pods -A --no-headers | awk '{print $1, "ready", $3, $4, "restarts", $5}' | sort | uniq -c
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: kube-${{ matrix.variant }}
+          path: results/*.json
+          if-no-files-found: ignore
+      - name: Platform down
+        if: ${{ !cancelled() }}
+        run: |
+          bash kube/platform.sh down
+          docker run -d --rm --name t -p 9143:80 nginx:1.29-alpine >/dev/null
+          sleep 3
+          curl -sS -o /dev/null -w 'published Docker port 9143 after down: %{http_code}\n' "http://$(hostname -I | awk '{print $1}'):9143/"
+          docker rm -f t >/dev/null
