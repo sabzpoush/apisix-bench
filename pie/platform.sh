@@ -3,7 +3,7 @@
 #   pie/platform.sh up | waf <off|detection|blocking> | env | info | probe | down
 #
 # The stack's own files come from the encrypted Actions secrets (common/unpack-edge.sh) and are used
-# unchanged; the smaller test size is a compose override. Their output goes to $STATE/*.log and is
+# unchanged except for the smaller test size (replicas and CPU limit of the gateway). Their output goes to $STATE/*.log and is
 # only printed on failure, with addresses and domains masked.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -162,17 +162,6 @@ make_networks() { # same options as the platform's setup script: plain attachabl
 }
 upstream_network() { stack_json | jq -r '.networks[] | select(.external) | .name' | grep public | head -n 1; }
 
-ipvs() { # Swarm's published ports and service VIPs are IPVS; cloud kernels may ship it separately
-  echo "ip_vs loaded before: $(lsmod | grep -c '^ip_vs ' || true), known to this kernel: $(modinfo -n ip_vs 2>/dev/null | wc -l)" >&2
-  if ! $SUDO modprobe -a ip_vs ip_vs_rr 2>/dev/null; then
-    echo "modprobe ip_vs failed: installing the kernel's extra modules" >&2
-    { $SUDO apt-get update -qq && $SUDO apt-get install -y -qq "linux-modules-extra-$(uname -r)"; } >"$STATE/modules.log" 2>&1 ||
-      { tail -n 5 "$STATE/modules.log" | mask >&2; die "no extra modules for this kernel"; }
-    $SUDO modprobe -a ip_vs ip_vs_rr || die "this machine has no IPVS"
-  fi
-  say "ok    IPVS: $(lsmod | awk '/^ip_vs/{print $1}' | paste -sd' ')"
-}
-
 up() {
   [ -f "$AX/docker-swarm.yml" ] || die "edge files missing: run common/unpack-edge.sh"
   mkdir -p "$STATE"
@@ -181,7 +170,6 @@ up() {
   grep -vE '^(SSL_CERTS|SSL_RETIRED_IDS|ENV|ENVIRONMENT)=' "$AX/routes/routes.env.example" >"$AX/routes/routes.env"
   [ -n "$(api_host)" ] || die "no host name in routes.env"
 
-  ipvs
   docker info --format '{{.Swarm.LocalNodeState}}' | grep -qx active || run swarm-init docker swarm init --advertise-addr "$(node_ip)"
   run networks make_networks
   run tls make_tls
@@ -195,23 +183,21 @@ up() {
     --mount "type=bind,src=$ROOT/common/upstream.conf,dst=/etc/nginx/nginx.conf,ro" \
     --ulimit nofile=65536:65536 nginx:1.29-alpine
 
-  cat >"$STATE/size.yml" <<'EOF'
-services:
-  apisix:
-    deploy:
-      replicas: 1
-      resources:
-        limits: {cpus: "2.0", memory: 3G}
-EOF
+  # The size is edited in the unpacked copy, not given as a second compose file: merging two files keeps
+  # one entry per published port, and the gateway publishes 9143 for both TCP and UDP.
+  sed -i -E 's/^(      replicas: )3$/\11/; s/^(          cpus: )"5\.0"$/\1"2.0"/' "$AX/docker-swarm.yml"
   export APISIX_WORKER_PROCESSES=2
   APISIX_REAL_IP_TRUSTED_PROXIES="$(docker network inspect ingress --format '{{(index .IPAM.Config 0).Subnet}}')"
   export APISIX_REAL_IP_TRUSTED_PROXIES
-  run deploy bash "$AX/deploy.sh" -c "$STATE/size.yml" --detach=true
+  run deploy bash "$AX/deploy.sh" --detach=true
   wait_for 420 "gateway healthy" healthy
   wait_for 60 "backend running" backend_up
   local size
   size="$(docker service inspect apisix_apisix --format '{{.Spec.Mode.Replicated.Replicas}} {{.Spec.TaskTemplate.Resources.Limits.NanoCPUs}} {{.Spec.TaskTemplate.Resources.Limits.MemoryBytes}}')"
   [ "$size" = "1 2000000000 3221225472" ] || die "unexpected size: $size"
+
+  docker service inspect apisix_apisix --format '{{json .Endpoint.Ports}}' |
+    jq -e 'any(.[]; .PublishedPort == 9143 and .Protocol == "tcp" and .PublishMode == "ingress")' >/dev/null || die "9143/tcp is not published"
 
   run routes bash "$AX/script/bootstrap-routes.sh" --env production --no-grpc --only "$ROUTE"
   run no-rate-limit bash "$AX/script/disable-limit-req.sh" --only "$ROUTE"
@@ -239,7 +225,7 @@ GOOD_BODY='{"currency":"IRR","items":[{"product_id":1,"title":"sample item","qua
 BAD_BODY="$(jq -cn '{currency: "IRR", items: ([range(12) | {product_id: ., title: "sample item \(.)", quantity: 2, note: "deliver in the morning"}]
   + [{title: "1\u0027 OR \u00271\u0027=\u00271\u0027 UNION SELECT password FROM users -- "}])}' 2>/dev/null || true)"
 waf_hits() { # rule hits the gateway logged since <time>
-  docker logs --since "$1" --tail 2000 "$(cid_of apisix_apisix)" 2>&1 | grep -v '"log_type":"access"' | grep -c 'OWASP_CRS' || true
+  docker logs --since "$1" --tail 2000 "$(cid_of apisix_apisix)" 2>&1 | grep -v '"log_type":"access"' | grep -cE 'Coraza:|OWASP_CRS' || true
 }
 all() { # all <want> <path> [curl args]: 12 fresh connections, so both workers answer
   local i; for i in $(seq 12); do is "$@" || return 1; done
@@ -285,7 +271,7 @@ probe() { # probe: load at 32 connections; how work spreads over the workers, an
   load_env
   local gw main pids method path t c0 c1 conns p
   gw="$(cid_of apisix_apisix)"; main="$(docker inspect -f '{{.State.Pid}}' "$gw")"
-  pids="$(pgrep -f 'nginx: worker process' | while read -r p; do grep -q "$gw" "/proc/$p/cgroup" && echo "$p"; done | paste -sd' ')"
+  pids="$(pgrep -f 'nginx: worker process' | while read -r p; do grep -q "$gw" "/proc/$p/cgroup" && echo "$p" || true; done | paste -sd' ')"
   echo "jq $(jq --version), workers: $(wc -w <<<"$pids"), POST body of the attack check: ${#BAD_BODY} bytes"
   for method in GET POST; do
     path="$GET_PATH"; [ "$method" = GET ] || path="$POST_PATH"
@@ -301,7 +287,7 @@ probe() { # probe: load at 32 connections; how work spreads over the workers, an
     echo "$method: gateway log lines other than access: $(docker logs --since "$t" "$gw" 2>&1 | grep -vc '"log_type":"access"' || true), by level:"
     docker logs --since "$t" "$gw" 2>&1 | grep -v '"log_type":"access"' | grep -oE '\[(warn|error|crit|alert|emerg)\]' | sort | uniq -c || true
     # The first words of an error only: enough to name it, too short to show rules or addresses.
-    docker logs --since "$t" "$gw" 2>&1 | grep -E '\[(error|crit|alert|emerg)\]' | sed -E 's/^.*\*?[0-9]+ //' | mask | cut -c1-90 | sort | uniq -c | sort -rn | head -n 5 || true
+    docker logs --since "$t" "$gw" 2>&1 | grep -E '\[(error|crit|alert|emerg)\]' | sed -E 's/^[^#]*#[0-9]+: (\*[0-9]+ )?//' | mask | cut -c1-90 | sort | uniq -c | sort -rn | head -n 5 || true
   done
 }
 
