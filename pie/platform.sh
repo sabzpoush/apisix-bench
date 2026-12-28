@@ -58,6 +58,28 @@ code() { curl -sk -m 15 -o /dev/null -w '%{http_code}' "$@" || true; } # new con
 lb() { code "$TARGET_LB$1" "${@:2}"; }
 is() { [ "$(lb "$2" "${@:3}")" = "$1" ]; }
 
+reach() { # why does a request fail: the same GET over every hop (status, curl exit code, curl error)
+  local gw up ip host url name
+  gw="$(cid_of apisix_apisix)"; up="$(cid_of "$SERVICE-service-main")"; host="$(api_host)"; ip="$(bridge_ip "$gw")"
+  try() {
+    local name="$1" out rc=0; shift
+    out="$(curl -sSk -m 8 -o "$STATE/reach-body" -w '%{http_code}' "$@" 2>"$STATE/reach-err")" || rc=$?
+    echo "  $name: status $out, curl exit $rc $(mask <"$STATE/reach-err"), body: $(head -c 80 "$STATE/reach-body" 2>/dev/null | mask)" >&2
+    rm -f "$STATE/reach-body"
+  }
+  echo "  name resolves to the node: $([ "$(getent ahostsv4 "$host" | awk 'NR==1{print $1}')" = "$(node_ip)" ] && echo yes || echo no)" >&2
+  try "published port, node address" --resolve "$host:9143:$(node_ip)" "https://$host:9143$GET_PATH"
+  try "published port, loopback" --resolve "$host:9143:127.0.0.1" "https://$host:9143$GET_PATH"
+  try "gateway container, TLS" --resolve "$host:9443:$ip" "https://$host:9443$GET_PATH"
+  try "gateway container, HTTP" -H "Host: $host" "http://$ip:9080$GET_PATH"
+  try "backend container" "http://$(bridge_ip "$up"):8080/"
+  echo "  backend name from the gateway: $(docker exec "$gw" getent hosts "$SERVICE-service-main" | wc -l) answer(s)" >&2
+  sleep 5 # the access log is buffered
+  docker logs --tail 400 "$gw" 2>/dev/null | grep '"log_type":"access"' | grep -oE '"(server_port|status|upstream_status)":"?[0-9, -]*' | paste -sd' ' | tail -c 600 >&2 || true
+  docker logs --since 2m "$gw" 2>&1 | grep -E '\[(error|crit|alert|emerg)\]' | mask | sort | uniq -c | tail -n 8 >&2 || true
+  docker logs --tail 5 "$up" 2>&1 | mask >&2 || true
+}
+
 load_env() {
   [ -f "$STATE/env" ] || die "run 'up' first"
   # shellcheck disable=SC1091
@@ -162,7 +184,10 @@ EOF
   $SUDO sed -i '/# apisix-bench-pie$/d' /etc/hosts
   echo "$(node_ip) $(api_host) # apisix-bench-pie" | $SUDO tee -a /etc/hosts >/dev/null
   write_env; load_env
-  wait_for 60 "GET through the published port" is 200 "$GET_PATH"
+  local i
+  for i in $(seq 30); do is 200 "$GET_PATH" && break; sleep 2; done
+  is 200 "$GET_PATH" || { reach; die "GET through the published port is not 200"; }
+  say "ok    GET through the published port"
   local direct; direct="$(code -H "Host: $TARGET_HOST" "$TARGET_DIRECT$GET_PATH")"
   [ "$direct" = 200 ] || die "direct GET answers $direct"
   say "up: one gateway replica, 2 workers, 2 CPUs, 3 GB"
