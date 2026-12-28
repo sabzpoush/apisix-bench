@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Kubernetes side of the benchmark: single-node RKE2 with Cilium and the repo's own gateway stack.
-#   kube/platform.sh up | waf <off|detection|blocking> | env | check | down
+#   kube/platform.sh up | waf <off|detection|blocking> | env | check | diagnose | down
 # KUBE_VARIANT=develop (default): the stack as its repo ships it.
 # KUBE_VARIANT=pie-waf: same stack with the Swarm side's gateway image, WAF rules and WAF script.
 # Needs the unpacked edge files (common/unpack-edge.sh) in EDGE_DIR. Nothing of them is printed:
@@ -301,6 +301,8 @@ case "${1:-}" in
   waf) waf "${2:-}" ;;
   env) print_env ;;
   check) check ;;
+  # shellcheck disable=SC1091
+  diagnose) . "$ROOT/kube/diagnose.sh"; diagnose ;;
   down) down ;;
   *) sed -n '2,9p' "$0"; exit 1 ;;
 esac

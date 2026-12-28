@@ -1,5 +1,6 @@
 # Kubernetes side: RKE2 + Cilium on the runner, the gateway stack, then the shared load test.
-# "[quick]" in the commit message runs a short load test (not a result).
+# "[quick]" in the commit message runs a short load test (not a result);
+# "[diagnose]" replaces the load test with kube/diagnose.sh.
 name: kube
 on:
   push:
@@ -15,7 +16,7 @@ jobs:
   bench:
     name: ${{ matrix.variant }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -50,14 +51,21 @@ jobs:
           vmstat 15 2 | tail -n 1 | awk '{print "CPU busy with no traffic: " 100-$15 "% of the machine"}'
           free -m
       - name: Load test
+        if: ${{ !contains(github.event.head_commit.message, '[diagnose]') }}
         env:
           MSG: ${{ github.event.head_commit.message }}
         run: |
           if [[ "$MSG" == *"[quick]"* ]]; then export REPEATS=1 DURATION=5 WARMUP=3; fi
           bash common/bench.sh kube "$KUBE_VARIANT"
       - name: No failed requests
+        if: ${{ !contains(github.event.head_commit.message, '[diagnose]') }}
         run: |
           jq -e '[.samples[] | .non_2xx + .socket_errors + .timeouts] | add == 0' "results/kube-$KUBE_VARIANT.json"
+      - name: Diagnose
+        if: ${{ contains(github.event.head_commit.message, '[diagnose]') }}
+        run: |
+          command -v wrk >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq wrk; } >/dev/null
+          bash kube/platform.sh diagnose
       - name: Pods after the test
         if: ${{ !cancelled() }}
         run: |
