@@ -10,7 +10,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 platform, variant = sys.argv[1], sys.argv[2]
 script = ROOT / platform / "platform.sh"
+# With the WAF on the gateway answers hundreds, not thousands, of requests per second: 64 connections
+# already saturate it, and at 256 wrk spins on unfinished TLS handshakes and steals the gateway's CPU.
 CONNS = [int(c) for c in os.getenv("CONNS", "16,64,256").split(",")]
+WAF_CONNS = [int(c) for c in os.getenv("WAF_CONNS", "8,32,64").split(",")]
 DURATION, WARMUP = int(os.getenv("DURATION", "20")), int(os.getenv("WARMUP", "8"))
 REPEATS = int(os.getenv("REPEATS", "3"))
 MODES = os.getenv("MODES", "off,detection,blocking").split(",")
@@ -37,7 +40,7 @@ def host_cpu():
 
 def wrk(url, host, method, conns, seconds):
     env = dict(os.environ, BENCH_HOST=host, BENCH_METHOD=method)
-    r = subprocess.run(["wrk", "-t2", f"-c{conns}", f"-d{seconds}s", "--timeout", "10s",
+    r = subprocess.run(["taskset", "-c", "2,3", "wrk", "-t2", f"-c{conns}", f"-d{seconds}s", "--timeout", "10s",
                         "-s", str(ROOT / "common/load.lua"), url], env=env, text=True, capture_output=True)
     m = re.search(r"^BENCHJSON (.*)$", r.stdout, re.M)
     if not m:
@@ -48,6 +51,7 @@ def wrk(url, host, method, conns, seconds):
 def measure(e, target, method, conns):
     url = e[target] + e["GET_PATH" if method == "GET" else "POST_PATH"]
     cg = e["APISIX_CGROUP"]
+    kids0 = os.times()
     c0, h0, t0 = cpu(cg), host_cpu(), time.time()
     r = wrk(url, e["TARGET_HOST"], method, conns, DURATION)
     c1, h1, dt = cpu(cg), host_cpu(), time.time() - t0
@@ -55,6 +59,8 @@ def measure(e, target, method, conns):
     r["gateway_cpus"] = round(used / dt, 2)
     r["requests_per_cpu_second"] = round(r["requests"] / used, 1) if used else None
     r["throttled_pct"] = round(100 * (c1["nr_throttled"] - c0["nr_throttled"]) / max(1, c1["nr_periods"] - c0["nr_periods"]), 1)
+    kids1 = os.times()
+    r["load_generator_cpus"] = round((kids1.children_user + kids1.children_system - kids0.children_user - kids0.children_system) / dt, 2)
     total = max(1, h1[0] - h0[0])
     r["host_busy_pct"] = round(100 * (1 - (h1[1] - h0[1]) / total), 1)
     r["host_steal_pct"] = round(100 * (h1[2] - h0[2]) / total, 2)
@@ -80,14 +86,15 @@ for rep in range(REPEATS):
     for mode in MODES[rep % len(MODES):] + MODES[:rep % len(MODES)]:
         sh("bash", str(script), "waf", mode)
         e = platform_env()
-        for target, method, conns in ([("TARGET_LB", m, c) for m in ("GET", "POST") for c in CONNS]
+        conns_list = CONNS if mode == "off" else WAF_CONNS
+        for target, method, conns in ([("TARGET_LB", m, c) for m in ("GET", "POST") for c in conns_list]
                                       + [("TARGET_DIRECT", "GET", 64)]):
-            if conns == CONNS[0] or target == "TARGET_DIRECT":
+            if conns == conns_list[0] or target == "TARGET_DIRECT":
                 wrk(e[target] + e["GET_PATH" if method == "GET" else "POST_PATH"], e["TARGET_HOST"], method, 64, WARMUP)
             r = dict(rep=rep, waf=mode, target=target, method=method, conns=conns, **measure(e, target, method, conns))
             result["samples"].append(r)
             print(f"{rep} waf={mode:9} {target:13} {method:4} c={conns:<4} rps={r['rps']:>8} p50={r['p50_ms']} p99={r['p99_ms']} "
                   f"cpu={r['gateway_cpus']} req/cpu-s={r['requests_per_cpu_second']} bad={r['non_2xx']}+{r['socket_errors']}+{r['timeouts']} "
-                  f"host={r['host_busy_pct']}%", flush=True)
+                  f"host={r['host_busy_pct']}% wrk={r['load_generator_cpus']}", flush=True)
 (ROOT / "results").mkdir(exist_ok=True)
 (ROOT / "results" / f"{platform}-{variant}.json").write_text(json.dumps(result, indent=1))
