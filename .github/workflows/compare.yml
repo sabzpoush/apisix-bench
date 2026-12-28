@@ -59,7 +59,7 @@ jobs:
       - name: Run both platforms in turn
         env:
           CONNS: "64"
-          WAF_CONNS: "32"
+          WAF_CONNS: "32,64"
           REPEATS: "2"
           DURATION: "20"
         run: |
