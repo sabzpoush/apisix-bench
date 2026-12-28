@@ -31,28 +31,34 @@ L
 load() {   # load <items> <connections> <seconds>: prints "requests bad p50 bytes"
   local p="$POST_PATH"; [ "$1" != 0 ] || p="$GET_PATH"
   ITEMS="$1" BENCH_HOST="$API_HOST" taskset -c 2,3 wrk -t"$(( $2 > 1 ? 2 : 1 ))" -c"$2" -d"$3s" --timeout 10s -s "$WORK/diag.lua" \
-    "https://$API_HOST:9143$p" | sed -n 's/^R //p'
+    "${LOAD_URL:-https://$API_HOST:9143}$p" | sed -n 's/^R //p'
 }
 
 listeners() {
-  echo "listen sockets on the TLS port (one per worker = reuseport): $(in_net ss -Hltn 'sport = :9443' | wc -l); on the HTTP port: $(in_net ss -Hltn 'sport = :9080' | wc -l)"
+  local p
+  for p in 9443 9080; do
+    echo "TCP listen sockets on $p, address and owning workers:"
+    in_net ss -Hltnp "sport = :$p" | sed -E 's/[^ ]+ +[0-9]+ +[0-9]+ +([^ ]+).*users:\((.*)\).*/\1 \2/; s/^(0\.0\.0\.0|\*):/any4:/; s/"[a-z.]+",//g; s/^/  /'
+  done
   kubectl -n apisix exec "$(apisix_pod .metadata.name)" -c apisix -- sh -c 'cat /usr/local/apisix/conf/nginx.conf' > "$LOG/nginx.conf"
-  echo "nginx.conf: listen lines with reuseport on 9443: $(grep -cE 'listen .*9443.*reuseport' "$LOG/nginx.conf" || true), accept_mutex: $(grep -oE 'accept_mutex +[a-z]+' "$LOG/nginx.conf" || echo 'not set (default off)'), worker_connections: $(grep -oE 'worker_connections +[0-9]+' "$LOG/nginx.conf" | head -n 1), multi_accept: $(grep -oE 'multi_accept +[a-z]+' "$LOG/nginx.conf" || echo 'not set')"
+  echo "nginx.conf listen lines for these ports:"
+  grep -oE 'listen .*(9443|9080).*;' "$LOG/nginx.conf" | sed -E 's/0\.0\.0\.0/any4/; s/^/  /' | sort | uniq -c
+  echo "nginx.conf: $(grep -oE 'accept_mutex +[a-z]+' "$LOG/nginx.conf" || echo 'accept_mutex not set (default off)')"
 }
 
-spread() {   # spread <connections> <tries>: connections and CPU of each worker, new connections every try
+spread() {   # spread <connections> <tries> <port>: connections and CPU of each worker, new connections every try
   local i a b w line t0 t1 out
   mapfile -t w < <(workers)
   for i in $(seq 1 "$2"); do
-    load 0 "$1" 7 > "$LOG/spread.txt" & line=$!
+    LOAD_URL="$([ "$3" = 9443 ] || echo "http://$(apisix_pod .status.podIP):$3")" load 0 "$1" 7 > "$LOG/spread.txt" & line=$!
     sleep 3
-    in_net ss -Htnp state established 'sport = :9443' > "$LOG/ss.txt"
+    in_net ss -Htnp state established "sport = :$3" > "$LOG/ss.txt"
     a=("$(ticks "${w[0]}")" "$(ticks "${w[1]}")"); t0=$(date +%s%N); sleep 3
     b=("$(ticks "${w[0]}")" "$(ticks "${w[1]}")"); t1=$(date +%s%N)
     wait "$line"
     out="$(awk -v c="$(getconf CLK_TCK)" -v d="$((t1 - t0))" -v a0="${a[0]}" -v b0="${b[0]}" -v a1="${a[1]}" -v b1="${b[1]}" \
       'BEGIN{printf "%.2f + %.2f", (b0-a0)/c/(d/1e9), (b1-a1)/c/(d/1e9)}')"
-    echo "  c=$1 try $i: connections per worker $(grep -c "pid=${w[0]}," "$LOG/ss.txt" || true) + $(grep -c "pid=${w[1]}," "$LOG/ss.txt" || true), not accepted yet $(grep -vc 'pid=' "$LOG/ss.txt" || true), CPUs per worker $out, requests $(cut -d' ' -f1 "$LOG/spread.txt")"
+    echo "  port $3 c=$1 try $i: connections per worker $(grep -c "pid=${w[0]}," "$LOG/ss.txt" || true) + $(grep -c "pid=${w[1]}," "$LOG/ss.txt" || true), not accepted yet $(grep -vc 'pid=' "$LOG/ss.txt" || true), CPUs per worker $out, requests $(cut -d' ' -f1 "$LOG/spread.txt")"
   done
 }
 
@@ -78,7 +84,7 @@ gateway_log() {   # gateway_log <since>: what the gateway logged besides access 
   kubectl -n apisix logs "$(apisix_pod .metadata.name)" -c apisix --since-time="$1" > "$LOG/gw.txt"
   grep -v '"log_type":"access"' "$LOG/gw.txt" > "$LOG/gw-other.txt" || true
   echo "  gateway log during the POST load: $(grep -c '"log_type":"access"' "$LOG/gw.txt" || true) access lines, $(wc -l < "$LOG/gw-other.txt") others ($(grep -oE '\[(warn|error|crit|alert|emerg)\]' "$LOG/gw-other.txt" | sort | uniq -c | xargs)); lines with panic, trap or a wasm failure: $(grep -ciE 'panic|trap|wasm.*(fail|error)|proxy_wasm.*(fail|error)|out of memory' "$LOG/gw-other.txt" || true)"
-  grep -viE 'coraza|owasp|ModSecurity' "$LOG/gw-other.txt" | sed -E 's/^[0-9/]+ [0-9:]+ //; s/, client:.*//; s/[0-9]+#[0-9]+: \*?[0-9]*//; s/[0-9]{2,}/N/g' | mask | cut -c1-160 | sort | uniq -c | sort -rn | head -n 5 | sed 's/^/    /'
+  { grep -viE 'coraza|owasp|ModSecurity' "$LOG/gw-other.txt" || true; } | sed -E 's/tx_id="[^"]*"/tx_id=X/; s/ while .*//; s/^[0-9/]+ [0-9:]+ //; s/, client:.*//; s/[0-9]+#[0-9]+: \*?[0-9]*//; s/[0-9]{2,}/N/g' | mask | cut -c1-160 | sort | uniq -c | sort -rn | sed -n '1,5s/^/    /p'
 }
 
 diagnose() {
@@ -89,7 +95,7 @@ diagnose() {
   for m in off detection; do
     waf "$m"
     echo "spread of connections, waf $m:"
-    for c in 8 16 32 64; do spread "$c" 4; done
+    for c in 8 64; do spread "$c" 4 9443; spread "$c" 4 9080; done
   done
   echo "bodies, waf detection:"
   body_seen
