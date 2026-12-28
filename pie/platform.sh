@@ -58,6 +58,25 @@ code() { curl -sk -m 15 -o /dev/null -w '%{http_code}' "$@" || true; } # new con
 lb() { code "$TARGET_LB$1" "${@:2}"; }
 is() { [ "$(lb "$2" "${@:3}")" = "$1" ]; }
 
+ingress_state() { # does Swarm publish ports on this machine at all, and what does dockerd say about it
+  echo "  docker $(docker version --format '{{.Server.Version}}'), firewall $(docker info --format '{{json .FirewallBackend}}' 2>/dev/null | mask), iptables $(iptables --version)" >&2
+  echo "  published by the gateway service: $(docker service inspect apisix_apisix --format '{{json .Endpoint.Ports}}')" >&2
+  echo "  asked for in its spec: $(docker service inspect apisix_apisix --format '{{json .Spec.EndpointSpec}}')" >&2
+  echo "  ingress members: $(docker network inspect ingress | jq -r '[.[0].Containers // {} | .[].Name | sub("[.][a-z0-9]{20,}$"; "")] | join(", ")')" >&2
+  echo "  node listeners: $($SUDO ss -ltnH | awk '{print $4}' | grep -oE ':(9143|442|18080)$' | sort -u | paste -sd' ')" >&2
+  # A plain service with one published port on the same Swarm: the machine or the stack?
+  docker service create --quiet --name ingress-check --publish 18080:80 nginx:1.29-alpine >/dev/null 2>&1 || true
+  local i c=000
+  for i in $(seq 10); do c="$(code "http://127.0.0.1:18080/")"; [ "$c" = 200 ] && break; sleep 1; done
+  echo "  plain service on published port 18080: status $c" >&2
+  docker service rm ingress-check >/dev/null 2>&1 || true
+  echo "  ingress rules in the nat table:" >&2
+  $SUDO iptables -t nat -S 2>&1 | grep -i ingress | mask | head -n 12 >&2 || true
+  echo "  modules: $(lsmod | awk '/^(ip_vs|xt_ipvs|xt_nat|nft_compat|vxlan|xt_REDIRECT|nf_conntrack)/{print $1}' | paste -sd' ')" >&2
+  echo "  dockerd warnings:" >&2
+  $SUDO journalctl -u docker --since '-10min' -o cat --no-pager 2>/dev/null | grep -E 'level=(warning|error)' | sed -E 's/^time="[^"]*" //' |
+    mask | sed -E 's/[a-z0-9]{25,}/<id>/g' | sort | uniq -c | sort -rn | head -n 15 >&2 || true
+}
 reach() { # why does a request fail: the same GET over every hop (status, curl exit code, curl error)
   local gw up ip host url name
   gw="$(cid_of apisix_apisix)"; up="$(cid_of "$SERVICE-service-main")"; host="$(api_host)"; ip="$(bridge_ip "$gw")"
@@ -73,6 +92,7 @@ reach() { # why does a request fail: the same GET over every hop (status, curl e
   try "gateway container, TLS" --resolve "$host:9443:$ip" "https://$host:9443$GET_PATH"
   try "gateway container, HTTP" -H "Host: $host" "http://$ip:9080$GET_PATH"
   try "backend container" "http://$(bridge_ip "$up"):8080/"
+  ingress_state
   echo "  backend name from the gateway: $(docker exec "$gw" getent hosts "$SERVICE-service-main" | wc -l) answer(s)" >&2
   sleep 5 # the access log is buffered
   docker logs --tail 400 "$gw" 2>/dev/null | grep '"log_type":"access"' | grep -oE '"(server_port|status|upstream_status)":"?[0-9, -]*' | paste -sd' ' | tail -c 600 >&2 || true
@@ -185,7 +205,7 @@ EOF
   echo "$(node_ip) $(api_host) # apisix-bench-pie" | $SUDO tee -a /etc/hosts >/dev/null
   write_env; load_env
   local i
-  for i in $(seq 30); do is 200 "$GET_PATH" && break; sleep 2; done
+  for i in $(seq 10); do is 200 "$GET_PATH" && break; sleep 2; done
   is 200 "$GET_PATH" || { reach; die "GET through the published port is not 200"; }
   say "ok    GET through the published port"
   local direct; direct="$(code -H "Host: $TARGET_HOST" "$TARGET_DIRECT$GET_PATH")"
