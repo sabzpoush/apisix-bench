@@ -1,0 +1,7 @@
+edge/
+results/
+.worktrees/
+__pycache__/
+*.pem
+*.key
+.env
