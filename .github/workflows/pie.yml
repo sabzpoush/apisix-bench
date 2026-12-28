@@ -1,0 +1,90 @@
+name: pie (Docker Swarm)
+
+on:
+  push:
+    branches: [bench/pie]
+    paths: ["pie/**", "common/**", ".github/workflows/pie.yml"]
+  workflow_dispatch:
+    inputs:
+      conns: {description: "Connection counts", default: "16,64,256"}
+      duration: {description: "Seconds per scenario", default: "20"}
+      repeats: {description: "Repeats", default: "3"}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pie-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the edge files
+        env:
+          EDGE_1: ${{ secrets.PIE_EDGE_1 }}
+          EDGE_2: ${{ secrets.PIE_EDGE_2 }}
+          EDGE_3: ${{ secrets.PIE_EDGE_3 }}
+          EDGE_4: ${{ secrets.PIE_EDGE_4 }}
+          EDGE_5: ${{ secrets.PIE_EDGE_5 }}
+          EDGE_6: ${{ secrets.PIE_EDGE_6 }}
+          EDGE_7: ${{ secrets.PIE_EDGE_7 }}
+          EDGE_8: ${{ secrets.PIE_EDGE_8 }}
+          EDGE_9: ${{ secrets.PIE_EDGE_9 }}
+        run: |
+          bash common/unpack-edge.sh
+          # Second safety net: the log masks every host name of the platform.
+          sed -n 's/^\(API\|WS\)_HOST_[A-Z]*=//p' edge/stacks/apisix/routes/routes.env.example | sort -u |
+            while read -r h; do echo "::add-mask::$h"; done
+
+      - name: Start the platform
+        run: bash pie/platform.sh up
+
+      - name: Prove every WAF mode
+        run: |
+          for mode in off detection blocking; do
+            bash pie/platform.sh waf "$mode"
+            bash pie/platform.sh info
+          done
+
+      - name: Worker balance and gateway log under load
+        run: |
+          command -v wrk >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq wrk; }
+          for mode in off detection; do
+            sudo -E bash pie/platform.sh waf "$mode"
+            sudo -E bash pie/platform.sh probe
+          done
+
+      - name: Benchmark
+        env:
+          CONNS: ${{ inputs.conns || '16,64,256' }}
+          DURATION: ${{ inputs.duration || '20' }}
+          REPEATS: ${{ inputs.repeats || '3' }}
+        run: bash common/bench.sh pie develop
+
+      - name: No failed request, no restart
+        run: |
+          python3 - <<'EOF'
+          import json
+          d = json.load(open("results/pie-develop.json"))
+          bad = sum(s["non_2xx"] + s["socket_errors"] + s["timeouts"] for s in d["samples"])
+          print("samples", len(d["samples"]), "failed requests", bad)
+          raise SystemExit(1 if bad else 0)
+          EOF
+          n="$(docker service ps -q apisix_apisix | wc -l)"
+          echo "gateway tasks: $n"; [ "$n" = 1 ]
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pie-develop
+          path: results/*.json
+          if-no-files-found: ignore
+
+      - name: Remove the platform
+        if: always()
+        run: sudo -E bash pie/platform.sh down
